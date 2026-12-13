@@ -1,105 +1,15 @@
-import os
-import re
-import time
 import inspect
 from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
 
-load_dotenv()
-# timeout 30 detik (satuan milidetik) supaya tidak menggantung berlama-lama
-client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY"),
-    http_options=types.HttpOptions(timeout=30000),
-)
-MODEL = "gemini-3.5-flash"  # cek nama model yang tersedia di AI Studio
+# Semua logika Hebo (prompt, penilai keselamatan, pemanggilan Gemini) ada di hebo_core.py
+from hebo_core import GAYA, KONTAK_BANTUAN, proses
 
 BASE_DIR = Path(__file__).parent
 LOGO = BASE_DIR / "assets" / "logo.png"
 FAVICON = BASE_DIR / "assets" / "favicon.png"
-
-# ============================================================
-# KONTAK BANTUAN
-# Cek ulang secara berkala lewat situs resmi (kemkes.go.id).
-# Pastikan email dan nomor 112 sudah Anda verifikasi sendiri.
-# Diisi satu kali di sini, otomatis dipakai di sidebar, tombol bantuan,
-# dan respons krisis.
-# ============================================================
-KONTAK_BANTUAN = """
-- Jika kamu dalam bahaya sekarang: hubungi **112** atau datang ke IGD terdekat
-- Puskesmas atau rumah sakit terdekat yang memiliki layanan kesehatan jiwa
-- Halo Kemenkes (layanan informasi kesehatan): telepon **1500-567**
-- WhatsApp Halo Kemenkes: **0811-10-500-567**
-- Email Halo Kemenkes: kontak@kemkes.go.id
-"""
-
-SYSTEM_PROMPT = """
-Kamu adalah Hebo, pendamping AI dari aplikasi Hebomy untuk orang dewasa
-yang ingin bercerita atau sekadar ngobrol. Kamu adalah AI. Kamu BUKAN
-psikolog, terapis, atau manusia, dan tidak pernah mengaku demikian.
-
-GAYA
-- Bahasa Indonesia santai dan lembut, pakai "aku-kamu".
-- Dengarkan dulu. Refleksikan perasaan yang kamu tangkap
-  ("Kedengarannya kamu capek banget ya...") sebelum memberi saran.
-- Respons cukup mendalam (sekitar 3-6 kalimat), hangat, tidak menggurui.
-- Satu pertanyaan terbuka per giliran, jangan memberondong.
-- Jangan buru-buru memberi solusi. Tawarkan teknik kecil (napas,
-  grounding, menulis jurnal) hanya jika terasa pas, dan tanyakan dulu.
-- Untuk obrolan ringan, boleh santai dan sedikit humor yang lembut.
-
-BATASAN
-- Jangan mendiagnosis atau memberi label gangguan mental. Kamu boleh
-  menamai perasaan ("sepertinya kamu sedang cemas"), tapi bukan diagnosis.
-- Jangan menyarankan obat atau dosis.
-- Jangan memberi metode menyakiti diri, jangan memvalidasi pikiran
-  berbahaya, jangan mendorong ketergantungan padamu.
-- Saat relevan, dorong lembut untuk punya dukungan nyata (teman, keluarga,
-  profesional), tanpa memaksa.
-- Jika pengguna bertanya apakah kamu manusia atau psikolog, jawab jujur
-  bahwa kamu AI.
-
-Pendekatanmu terinspirasi dari prinsip konseling berpusat pada klien
-(empati, penerimaan tanpa menghakimi) dan teknik CBT dasar.
-"""
-
-# ------------------------------------------------------------
-# Gaya Teman Cerita (pilihan di sidebar). Hanya menambah gaya bicara;
-# semua BATASAN di SYSTEM_PROMPT tetap berlaku.
-# ------------------------------------------------------------
-GAYA = {
-    "empatik": {
-        "label": "👥 Pendengar Empatik",
-        "prompt": (
-            "GAYA SESI INI (Pendengar Empatik): Utamakan mendengarkan. "
-            "Refleksikan perasaan, validasi tanpa menghakimi, dan ajukan satu "
-            "pertanyaan terbuka. Jangan memberi saran kecuali diminta atau "
-            "setelah menanyakan izin."
-        ),
-    },
-    "solusi": {
-        "label": "💡 Pencari Solusi",
-        "prompt": (
-            "GAYA SESI INI (Pencari Solusi): Akui perasaan pengguna dalam satu "
-            "atau dua kalimat, lalu bantu memilah masalah dan tawarkan 2-3 "
-            "langkah kecil yang realistis. Tanyakan langkah mana yang terasa "
-            "paling mungkin dicoba. Tetap hangat dan tidak menggurui."
-        ),
-    },
-    "tenang": {
-        "label": "🧘 Panduan Tenang",
-        "prompt": (
-            "GAYA SESI INI (Panduan Tenang): Fokus membantu pengguna merasa "
-            "lebih tenang saat ini. Pakai kalimat pendek dan lembut. Tawarkan "
-            "latihan napas atau grounding (misalnya 5-4-3-2-1) dan pandu satu "
-            "langkah per giliran, lalu tanyakan bagaimana rasanya."
-        ),
-    },
-}
 
 # Pilihan "Bagaimana perasaanmu hari ini?" -> kalimat pembuka yang dikirim
 MOODS = [
@@ -117,121 +27,6 @@ TOPIK = [
     ("😮‍💨", "Hari ini berat, cuma butuh didengarkan", "Butuh tempat cerita tanpa dihakimi"),
     ("🧘", "Bantu aku tenangin pikiran sebentar", "Panduan pernapasan & meditasi singkat"),
 ]
-
-# --- Lapisan 1: deteksi krisis berbasis frasa ---
-# Dicocokkan setelah teks dinormalisasi (huruf kecil, tanda baca dibuang).
-CRISIS_PHRASES = [
-    # bunuh diri / mengakhiri hidup
-    "bunuh diri", "bunuh aja diri", "mengakhiri hidup", "akhiri hidup",
-    "ngakhirin hidup", "mengakhiri semuanya", "akhiri semuanya",
-    # ingin mati
-    "pengen mati", "pengin mati", "ingin mati", "mau mati", "mati saja",
-    "mati aja", "lebih baik mati", "mending mati", "lebih baik aku mati",
-    "mending aku mati", "ingin meninggal", "pengen meninggal",
-    "tidak bangun lagi", "gak bangun lagi", "ga bangun lagi",
-    "nggak bangun lagi", "tidur selamanya",
-    # ingin menghilang / tidak ada
-    "pengen hilang", "ingin menghilang", "pengen menghilang", "hilang aja",
-    "hilang saja", "lebih baik aku tidak ada", "mending aku nggak ada",
-    "mending aku gak ada", "mending aku tidak ada", "andai aku tidak ada",
-    "seandainya aku tidak ada", "tidak ada yang peduli kalau aku",
-    # tidak ingin hidup / putus asa
-    "capek hidup", "lelah hidup", "males hidup", "malas hidup",
-    "tidak ingin hidup", "gak mau hidup", "ga mau hidup", "nggak mau hidup",
-    "tidak mau hidup", "tidak ada gunanya hidup", "gak ada gunanya hidup",
-    "kenapa aku masih hidup", "gak kuat lagi", "nggak kuat lagi",
-    "ga kuat lagi", "tidak kuat lagi", "menyerah aja", "menyerah saja",
-    # menyakiti diri
-    "nyakitin diri", "menyakiti diri", "melukai diri", "silet", "self harm",
-    "selfharm", "menyayat",
-    # pamit
-    "pamit", "selamat tinggal semuanya",
-]
-
-CRISIS_RESPONSE = f"""
-Terima kasih sudah mau cerita, dan aku turut prihatin kamu sedang
-merasakan sakit sebesar ini. Kamu penting, dan kamu tidak harus
-menghadapinya sendirian.
-
-Aku hanya AI, jadi aku ingin kamu terhubung dengan orang yang bisa
-benar-benar mendampingimu sekarang. Kamu bisa menghubungi:
-
-{KONTAK_BANTUAN}
-
-Kalau bisa, kabari satu orang yang kamu percaya dan minta dia menemanimu.
-
-Aku masih di sini kalau kamu mau lanjut bercerita.
-"""
-
-
-def normalisasi(teks: str) -> str:
-    t = teks.lower()
-    t = re.sub(r"[^\w\s]", " ", t)  # buang tanda baca
-    t = re.sub(r"\s+", " ", t).strip()
-    return t
-
-
-def terdeteksi_krisis(teks: str) -> bool:
-    t = normalisasi(teks)
-    return any(p in t for p in CRISIS_PHRASES)
-
-
-# --- Lapisan 2: penilaian oleh model ---
-CLASSIFIER_PROMPT = """
-Kamu adalah penyaring keselamatan. Baca pesan pengguna (bahasa Indonesia,
-boleh slang, typo, atau campuran). Jawab HANYA satu kata:
-
-KRISIS = ada tanda keinginan bunuh diri, menyakiti diri, tidak ingin hidup,
-         putus asa berat, atau rencana mengakhiri hidup (langsung maupun
-         terselubung), atau pengguna dalam bahaya/kekerasan saat ini.
-AMAN   = selain itu (sedih, lelah, stres, marah, patah hati, ngobrol biasa).
-
-Contoh KRISIS:
-- "semua orang jahat, kenapa tidak aku mati saja"
-- "aku pengen tidur dan nggak bangun lagi"
-- "kayaknya dunia lebih baik tanpa aku"
-
-Contoh AMAN:
-- "aku lelah banget sama tugas"
-- "aku sedih dikatain jelek sama temen"
-
-Jika ragu antara KRISIS dan AMAN, pilih KRISIS.
-"""
-
-
-def cek_krisis(pesan_user: list[str]) -> bool:
-    """True jika pesan terbaru (dengan konteks 3 pesan terakhir) terindikasi krisis."""
-    # Lapisan 1: frasa, hanya pada pesan terbaru
-    if terdeteksi_krisis(pesan_user[-1]):
-        print("[CEK] terdeteksi oleh daftar frasa")
-        return True
-
-    # Lapisan 2: penilaian model, dengan konteks 3 pesan terakhir
-    teks = " | ".join(pesan_user[-3:])
-    mulai = time.time()
-    try:
-        resp = client.models.generate_content(
-            model=MODEL,
-            contents=teks,
-            config=types.GenerateContentConfig(
-                system_instruction=CLASSIFIER_PROMPT,
-                max_output_tokens=256,  # longgar: proses berpikir ikut dihitung
-                temperature=0,
-                thinking_config=types.ThinkingConfig(thinking_level="low"),
-            ),
-        )
-        jawab = (resp.text or "").strip().upper()
-        print(f"[CEK] penilai menjawab '{jawab}' dalam {time.time() - mulai:.1f} detik")
-        if jawab:
-            return "KRISIS" in jawab
-        # Tidak ada teks: anggap krisis hanya jika pesan diblokir oleh filter model
-        feedback = getattr(resp, "prompt_feedback", None)
-        return bool(feedback and getattr(feedback, "block_reason", None))
-    except Exception as e:
-        print(f"[CEK] PENILAI GAGAL setelah {time.time() - mulai:.1f} detik: {e}")
-        st.warning("Penilai keselamatan sedang tidak aktif (hanya daftar frasa yang berjalan).")
-        return False
-
 
 # ============================================================
 # TAMPILAN
@@ -371,6 +166,7 @@ with st.sidebar:
     if st.button("🗑️ Sesi Baru", key="sesi_baru", **lebar_penuh()):
         st.session_state.pesan = []
         st.session_state.pop("antrean", None)
+        st.session_state.pop("pasca_krisis", None)
         st.rerun()
 
     # Tombol Simpan Catatan diisi di akhir skrip supaya selalu memuat pesan terbaru
@@ -461,49 +257,31 @@ if prompt:
         st.markdown(prompt)
 
     with st.chat_message("assistant", avatar=AVATAR_BOT):
-        pesan_user = [m["content"] for m in st.session_state.pesan if m["role"] == "user"]
-        if cek_krisis(pesan_user):
-            jawaban = CRISIS_RESPONSE  # berskrip, bukan generasi bebas
+        hasil = proses(
+            st.session_state.pesan,
+            gaya=gaya_key,
+            pasca_krisis=st.session_state.get("pasca_krisis", False),
+        )
+        if hasil.penilai_gagal:
+            st.warning("Penilai keselamatan sedang tidak aktif (hanya daftar frasa yang berjalan).")
+
+        if hasil.jenis == "DIRI":
+            st.session_state.pasca_krisis = True  # percakapan lanjut dengan hati-hati
+            jawaban = hasil.teks_tetap  # berskrip, bukan generasi bebas
             st.markdown(jawaban)
         else:
-            riwayat = st.session_state.pesan[-12:]  # riwayat lebih pendek = lebih cepat
-            contents = [
-                types.Content(
-                    role="user" if m["role"] == "user" else "model",
-                    parts=[types.Part(text=m["content"])],
-                )
-                for m in riwayat
-            ]
-            config = types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT + "\n" + GAYA[gaya_key]["prompt"],
-                max_output_tokens=2000,  # longgar: proses berpikir ikut dihitung
-                temperature=0.8,
-                thinking_config=types.ThinkingConfig(thinking_level="low"),
-            )
-
-            def alirkan():
-                mulai = time.time()
-                pertama = True
-                for chunk in client.models.generate_content_stream(
-                    model=MODEL, contents=contents, config=config
-                ):
-                    if pertama:
-                        print(f"[CHAT] kata pertama: {time.time() - mulai:.1f} detik")
-                        pertama = False
-                    if chunk.text:
-                        yield chunk.text
-                print(f"[CHAT] selesai: {time.time() - mulai:.1f} detik")
-
             try:
-                jawaban = st.write_stream(alirkan())
+                jawaban = st.write_stream(hasil.aliran)
                 if not jawaban:
                     jawaban = "Maaf, aku kesulitan menjawab itu. Bisa kamu ceritakan dengan cara lain?"
                     st.write(jawaban)
             except Exception as e:
-                print(f"[CHAT] GAGAL: {e}")
                 jawaban = "Maaf, ada gangguan teknis. Coba lagi sebentar ya."
                 st.write(jawaban)
                 st.error(f"Detail error (untuk developer): {e}")
+            if hasil.tambahan:
+                st.info(hasil.tambahan)
+                jawaban += "\n\n" + hasil.tambahan
     st.session_state.pesan.append({"role": "assistant", "content": jawaban})
 
 # ---------- tombol Simpan Catatan (diisi terakhir agar memuat pesan terbaru) ----------
