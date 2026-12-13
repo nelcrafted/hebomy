@@ -3,3 +3,4 @@ venv/
 __pycache__/
 .venv/
 .streamlit/secrets.toml
+tes_model.py

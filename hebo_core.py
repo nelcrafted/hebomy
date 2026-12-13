@@ -23,12 +23,12 @@ client = genai.Client(
     http_options=types.HttpOptions(timeout=20000),  # 20 detik per percobaan
 )
 
-MODEL = "gemini-3.5-flash"                    # balasan chat
+MODEL = "gemini-3.1-flash-lite"               # balasan chat
 MODEL_CEK = "gemini-3.5-flash-lite"           # penilai keselamatan (lebih ringan)
-MODEL_CADANGAN = "gemini-3.1-flash-lite"      # cadangan chat
+MODEL_CADANGAN = "gemini-3.5-flash"      # cadangan chat
 MODEL_CEK_CADANGAN = "gemini-3.1-flash-lite"  # cadangan penilai
-THINKING = "low"
-RIWAYAT_MAKS = 10
+THINKING = "minimal"
+RIWAYAT_MAKS = 6
 PERCOBAAN = 2   # percobaan per model sebelum pindah ke cadangan
 JEDA = 1.5      # detik jeda antar percobaan 
 
