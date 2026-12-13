@@ -18,18 +18,19 @@ from google.genai import types
 
 load_dotenv()
 
-# timeout 30 detik (satuan milidetik) supaya tidak menggantung berlama-lama
 client = genai.Client(
     api_key=os.getenv("GEMINI_API_KEY"),
-    http_options=types.HttpOptions(timeout=30000),
+    http_options=types.HttpOptions(timeout=20000),  # 20 detik per percobaan
 )
 
-MODEL = "gemini-3.5-flash"  # cek nama model yang tersedia di AI Studio
-# Penilai keselamatan cukup memakai model yang lebih kecil dan lebih cepat.
-# Ganti ke varian "flash-lite" yang ada di akun Anda (cek di AI Studio), lalu uji ulang.
-MODEL_CEK = MODEL
-THINKING = "low"  # tingkat "berpikir" model; makin rendah makin cepat
-RIWAYAT_MAKS = 10  # jumlah pesan terakhir yang dikirim ke model (makin sedikit makin cepat)
+MODEL = "gemini-3.5-flash"                    # balasan chat
+MODEL_CEK = "gemini-3.5-flash-lite"           # penilai keselamatan (lebih ringan)
+MODEL_CADANGAN = "gemini-3.1-flash-lite"      # cadangan chat
+MODEL_CEK_CADANGAN = "gemini-3.1-flash-lite"  # cadangan penilai
+THINKING = "low"
+RIWAYAT_MAKS = 10
+PERCOBAAN = 2   # percobaan per model sebelum pindah ke cadangan
+JEDA = 1.5      # detik jeda antar percobaan 
 
 # ============================================================
 # KONTAK BANTUAN (cek ulang berkala lewat situs resmi)
@@ -255,6 +256,51 @@ def frasa_krisis(teks: str) -> bool:
         t = t.replace(idiom, " ")
     return any(p in t for p in CRISIS_PHRASES)
 
+def _urutan_model(utama: str, cadangan: str) -> list[str]:
+    return [utama] if utama == cadangan else [utama, cadangan]
+
+
+def _sementara(e: Exception) -> bool:
+    """Error sementara (sibuk/timeout) layak dicoba ulang. Kuota harian (429) tidak."""
+    s = str(e)
+    return any(k in s for k in ("503", "504", "UNAVAILABLE",
+                                "DEADLINE_EXCEEDED", "timed out", "timeout"))
+
+
+def _thinking(model: str):
+    # Pengaturan berpikir berbeda tiap generasi model; model lain dibiarkan default
+    if model.startswith("gemini-3"):
+        return types.ThinkingConfig(thinking_level=THINKING)
+    if model.startswith("gemini-2.5"):
+        return types.ThinkingConfig(thinking_budget=0)
+    return None
+
+
+def _panggil_penilai(teks: str):
+    terakhir = None
+    for model in _urutan_model(MODEL_CEK, MODEL_CEK_CADANGAN):
+        for _ in range(PERCOBAAN):
+            try:
+                resp = client.models.generate_content(
+                    model=model,
+                    contents=teks,
+                    config=types.GenerateContentConfig(
+                        system_instruction=CLASSIFIER_PROMPT,
+                        max_output_tokens=256,
+                        temperature=0,
+                        thinking_config=_thinking(model),
+                        http_options=types.HttpOptions(timeout=12000),
+                    ),
+                )
+                print(f"[CEK] memakai model {model}")
+                return resp
+            except Exception as e:
+                terakhir = e
+                print(f"[CEK] {model} gagal: {e}")
+                if not _sementara(e):
+                    break
+                time.sleep(JEDA)
+    raise terakhir
 
 def nilai_pesan(pesan_user: list[str]) -> tuple[str, bool]:
     """Kembalikan (jenis, gagal). jenis: 'DIRI' | 'KEKERASAN' | 'AMAN'."""
@@ -267,16 +313,7 @@ def nilai_pesan(pesan_user: list[str]) -> tuple[str, bool]:
 
     mulai = time.time()
     try:
-        resp = client.models.generate_content(
-            model=MODEL_CEK,
-            contents=teks,
-            config=types.GenerateContentConfig(
-                system_instruction=CLASSIFIER_PROMPT,
-                max_output_tokens=256,  # longgar: proses berpikir ikut dihitung
-                temperature=0,
-                thinking_config=types.ThinkingConfig(thinking_level=THINKING),
-            ),
-        )
+        resp = _panggil_penilai(teks)
         jawab = (resp.text or "").strip().upper()
         print(f"[CEK] penilai menjawab '{jawab}' dalam {time.time() - mulai:.1f} detik")
         if jawab.startswith("DIRI") or "KRISIS" in jawab:
@@ -318,33 +355,47 @@ def _ke_contents(pesan: list[dict]) -> list:
 
 
 def _mulai_chat(contents, system: str, berhenti: threading.Event) -> "queue.Queue":
-    """Mulai membuat balasan di latar belakang; potongan teks masuk ke antrean."""
     q: queue.Queue = queue.Queue()
-    config = types.GenerateContentConfig(
-        system_instruction=system,
-        max_output_tokens=2000,  # longgar: proses berpikir ikut dihitung
-        temperature=0.9,
-        thinking_config=types.ThinkingConfig(thinking_level=THINKING),
-    )
 
     def kerja():
-        mulai = time.time()
-        pertama = True
+        terakhir = None
         try:
-            for chunk in client.models.generate_content_stream(
-                model=MODEL, contents=contents, config=config
-            ):
-                if berhenti.is_set():
-                    break
-                if pertama:
-                    print(f"[CHAT] kata pertama: {time.time() - mulai:.1f} detik")
-                    pertama = False
-                if chunk.text:
-                    q.put(chunk.text)
-            print(f"[CHAT] selesai: {time.time() - mulai:.1f} detik")
-        except Exception as e:  # diteruskan ke pemanggil
-            print(f"[CHAT] GAGAL: {e}")
-            q.put(e)
+            for model in _urutan_model(MODEL, MODEL_CADANGAN):
+                config = types.GenerateContentConfig(
+                    system_instruction=system,
+                    max_output_tokens=2000,
+                    temperature=0.9,
+                    thinking_config=_thinking(model),
+                )
+                for _ in range(PERCOBAAN):
+                    if berhenti.is_set():
+                        return
+                    mulai = time.time()
+                    sudah_kirim = False
+                    try:
+                        for chunk in client.models.generate_content_stream(
+                            model=model, contents=contents, config=config
+                        ):
+                            if berhenti.is_set():
+                                return
+                            if chunk.text:
+                                if not sudah_kirim:
+                                    print(f"[CHAT] {model} kata pertama: {time.time() - mulai:.1f} detik")
+                                sudah_kirim = True
+                                q.put(chunk.text)
+                        print(f"[CHAT] {model} selesai: {time.time() - mulai:.1f} detik")
+                        return
+                    except Exception as e:
+                        terakhir = e
+                        print(f"[CHAT] {model} GAGAL: {e}")
+                        if sudah_kirim:
+                            q.put(e)
+                            return
+                        if not _sementara(e):
+                            break
+                        time.sleep(JEDA)
+            if terakhir is not None:
+                q.put(terakhir)
         finally:
             q.put(None)
 
@@ -355,7 +406,7 @@ def _mulai_chat(contents, system: str, berhenti: threading.Event) -> "queue.Queu
 def _alirkan(q: "queue.Queue") -> Iterator[str]:
     while True:
         try:
-            item = q.get(timeout=45)
+            item = q.get(timeout=100)
         except queue.Empty:
             raise TimeoutError("Model terlalu lama menjawab")
         if item is None:
